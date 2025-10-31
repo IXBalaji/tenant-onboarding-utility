@@ -49,7 +49,6 @@ foreach (var t in tenants)
     try
     {
         var result = await Provisioning.OnboardAsync(cfg, t, runId, logger);
-        logger.LogInformation("SUCCESS TenantId={TenantId} Db={Db} OwnerUserId={UserId}", result.TenantId, result.DbName, result.OwnerUserId);
     }
     catch (Exception ex)
     {

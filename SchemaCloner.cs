@@ -8,14 +8,16 @@ public static class SchemaClone
 {
     public static async Task CloneTableSchemasAsync(MySqlConnection serverConn, string sourceDb, string targetDb, string charset = "utf8mb4", string collation = "utf8mb4_0900_ai_ci")
     {
+        if (serverConn is null) throw new ArgumentNullException(nameof(serverConn));
+
         await Exec(serverConn, $"CREATE DATABASE IF NOT EXISTS `{targetDb}` CHARACTER SET {charset} COLLATE {collation};");
 
         var tables = await List(serverConn,
-                                @"SELECT TABLE_NAME
-                                  FROM INFORMATION_SCHEMA.TABLES
-                                  WHERE TABLE_SCHEMA=@s AND TABLE_TYPE='BASE TABLE'
-                                  ORDER BY TABLE_NAME;",
-                                P("@s", sourceDb));
+            @"SELECT TABLE_NAME
+              FROM INFORMATION_SCHEMA.TABLES
+              WHERE TABLE_SCHEMA=@s AND TABLE_TYPE='BASE TABLE'
+              ORDER BY TABLE_NAME;",
+            P("@s", sourceDb));
 
         await Exec(serverConn, $"USE `{targetDb}`;");
         await Exec(serverConn, "SET FOREIGN_KEY_CHECKS=0;");
@@ -25,16 +27,22 @@ public static class SchemaClone
             var ddl = await ShowCreate(serverConn, $"SHOW CREATE TABLE `{sourceDb}`.`{t}`;", 1);
 
             var exists = await Scalar<int>(serverConn,
-                                        @"SELECT COUNT(*)
-                                          FROM INFORMATION_SCHEMA.TABLES
-                                          WHERE TABLE_SCHEMA=@db AND TABLE_NAME=@t;",
-                                        P("@db", targetDb), P("@t", t));
+                @"SELECT COUNT(*)
+                  FROM INFORMATION_SCHEMA.TABLES
+                  WHERE TABLE_SCHEMA=@db AND TABLE_NAME=@t;",
+                P("@db", targetDb), P("@t", t));
 
             if (exists == 0)
+            {
                 await Exec(serverConn, ddl);
+            }
+
+            // Always reset counter for safety (ensures predictable next IDs)
+            await Exec(serverConn, $"ALTER TABLE `{targetDb}`.`{t}` AUTO_INCREMENT = 1;");
         }
 
         await Exec(serverConn, "SET FOREIGN_KEY_CHECKS=1;");
+        Console.WriteLine($"[SchemaClone] Schema clone complete from `{sourceDb}` → `{targetDb}`.");
     }
 
     public static async Task SeedMasterTablesAsync(MySqlConnection serverConn, string sourceDb, string targetDb, IEnumerable<string> masterTables)
@@ -54,36 +62,41 @@ public static class SchemaClone
 
                 var srcOk = await Scalar<int>(serverConn,
                     @"SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES
-                  WHERE TABLE_SCHEMA=@s AND TABLE_NAME=@t;",
+                      WHERE TABLE_SCHEMA=@s AND TABLE_NAME=@t;",
                     P("@s", sourceDb), P("@t", t));
 
                 var tgtOk = await Scalar<int>(serverConn,
                     @"SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES
-                  WHERE TABLE_SCHEMA=@s AND TABLE_NAME=@t;",
+                      WHERE TABLE_SCHEMA=@s AND TABLE_NAME=@t;",
                     P("@s", targetDb), P("@t", t));
 
                 if (srcOk == 0 || tgtOk == 0)
                     throw new InvalidOperationException($"Master table '{t}' missing in source or target.");
 
-                // wipe target first (your original behavior)
-                await Exec(serverConn, $"DELETE FROM `{targetDb}`.`{t}`;");
+                // Truncate for atomic reset (auto_increment resets automatically)
+                await Exec(serverConn, $"TRUNCATE TABLE `{targetDb}`.`{t}`;");
 
                 if (string.Equals(t, "listoptions", StringComparison.OrdinalIgnoreCase))
                 {
-                    // copy all except these Type values
                     await Exec(serverConn, $@"
-                    INSERT INTO `{targetDb}`.`{t}`
-                    SELECT * FROM `{sourceDb}`.`{t}`
-                    WHERE `Type` NOT IN ('Machine Type','Machine Issue Type');");
+                        INSERT INTO `{targetDb}`.`{t}`
+                        SELECT * FROM `{sourceDb}`.`{t}`
+                        WHERE `Type` NOT IN ('Machine Type','Machine Issue Type');");
                 }
                 else
                 {
-                    // normal copy
                     await Exec(serverConn, $@"
-                    INSERT INTO `{targetDb}`.`{t}`
-                    SELECT * FROM `{sourceDb}`.`{t}`;");
+                        INSERT INTO `{targetDb}`.`{t}`
+                        SELECT * FROM `{sourceDb}`.`{t}`;");
                 }
             }
+            
+            Console.WriteLine("[SchemaClone] Master tables seeded successfully.");
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[SchemaClone]  Error seeding master tables: {ex.Message}");
+            throw;
         }
         finally
         {

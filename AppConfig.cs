@@ -39,7 +39,7 @@ public sealed class TenantConfig
     public int Seats { get; set; } = 1;
     public decimal? InitialCost { get; set; }
     public DateTime? ExpiresOn { get; set; }
-    public  LicenseTypeConfig LicenseType { get; set; }
+    public  List<LicenseTypeConfig> LicenseType { get; set; }
 }
 
 public sealed class LicenseTypeConfig
