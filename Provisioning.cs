@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.Data;
 using System.Globalization;
+using System.Linq;
 using System.Threading.Tasks;
 
 public static class Provisioning
@@ -33,14 +34,11 @@ public static class Provisioning
         var gotLock = await Scalar<int?>(lic, "SELECT GET_LOCK(@k, 30);", P("@k", lockKey)) ?? 0;
         if (gotLock != 1) throw new InvalidOperationException("Could not acquire onboarding lock.");
 
-        // vars used for compensation
-        long customerId = 0, licTenantID = 0, customerLicenseId = 0;
+        // vars used for compensation - Updated to support multiple license types
+        long customerId = 0, licTenantID = 0;
         string? multiTenantId = null, aspnetuserId = null;
-        var licenseTypeIds = new List<long>();
-
-
-
-        var uniqueToken = Guid.NewGuid().ToString();
+       
+        var licenses = new List<licenses>();
 
         try
         {
@@ -52,8 +50,6 @@ public static class Provisioning
             {
                 var createdUtc = DateTime.UtcNow.Date;
                 var (startDate, expiresOn) = Utils.ComputeTerm(t.RenewalFrequency, createdUtc, inclusiveEnd: true);
-
-
 
                 await Exec(lic, tx, @" INSERT INTO customers (Customer, Email, Website, Status, RenewalFrequency)
                                        VALUES (@Customer, @Email, @Website, @Status, @RenewalFrequency);",
@@ -77,8 +73,10 @@ public static class Provisioning
 
                 licTenantID = await Scalar<long?>(lic, tx, "SELECT LAST_INSERT_ID();") ?? 0;
 
+                // Create license types and corresponding customer licenses
                 foreach (var lt in t.LicenseType)
                 {
+                    // Create license type
                     await Exec(lic, tx, @" INSERT INTO licensetypes (Type, NumberOfLicenses, CustomerID, TenantID, Price)
                                            VALUES (@type, @NumberOfLicenses, @CustomerID, @TenantID, @Price);",
                                     P("@type", lt.LicenseType),
@@ -88,21 +86,33 @@ public static class Provisioning
                                     P("@Price", lt.LicensePrice)
                     );
 
-                    var id = await Scalar<long?>(lic, tx, "SELECT LAST_INSERT_ID();") ?? 0;
-                    licenseTypeIds.Add(id);
-                }
-                await Exec(lic, tx, @"
-                    INSERT INTO customerlicenses (LicenseTypeID, UniqueToken, Active, StartDate, ExpiresOn, Price)
-                    VALUES (@LicenseTypeID, @UniqueToken, @Active, @StartDate, @ExpiresOn, @Price);",
-                    P("@LicenseTypeID", licenseTypeIds[0]),
-                    P("@UniqueToken", uniqueToken),
-                    P("@Active", 0),
-                    P("@StartDate", startDate),
-                    P("@ExpiresOn", expiresOn),
-                    P("@Price", t.InitialCost));
+                    var licenseTypeId = await Scalar<long?>(lic, tx, "SELECT LAST_INSERT_ID();") ?? 0;
+                   
 
-                customerLicenseId = await Scalar<long?>(lic, tx, "SELECT LAST_INSERT_ID();") ?? 0;
-                logger.LogInformation("✅ [Licensing Phase] Committed successfully for tenant {TenantKey}", t.TenantKey);
+                    // Generate unique token for this license type
+                    var uniqueToken = Guid.NewGuid().ToString();
+
+                    // Create customer license for this license type
+                    await Exec(lic, tx, @"
+                        INSERT INTO customerlicenses (LicenseTypeID, UniqueToken, Active, StartDate, ExpiresOn, Price)
+                        VALUES (@LicenseTypeID, @UniqueToken, @Active, @StartDate, @ExpiresOn, @Price);",
+                        P("@LicenseTypeID", licenseTypeId),
+                        P("@UniqueToken", uniqueToken),
+                    P("@Active", 0),
+                        P("@StartDate", startDate),
+                        P("@ExpiresOn", expiresOn),
+                        P("@Price", lt.LicensePrice));
+
+                    var customerLicenseId = await Scalar<long?>(lic, tx, "SELECT LAST_INSERT_ID();") ?? 0;
+
+                    licenses.Add(new licenses { licenseTypeId=licenseTypeId, customerLicenseId= customerLicenseId, UniqueToken = uniqueToken});
+
+                    logger.LogInformation("Created license type {LicenseType} (ID: {LicenseTypeId}) and customer license (ID: {CustomerLicenseId}) with token {UniqueToken}",
+                        lt.LicenseType, licenseTypeId, customerLicenseId, uniqueToken);
+                }
+
+                logger.LogInformation("[Licensing Phase] Committed successfully for tenant {TenantKey} with {LicenseCount} license types",
+                    t.TenantKey, licenses.Count);
 
                 await tx.CommitAsync();
 
@@ -110,7 +120,7 @@ public static class Provisioning
             catch (Exception ex)
             {
                 await tx.RollbackAsync();
-                // don’t swallow – bail out and let compensation handle nothing (since nothing else was written)
+                // don't swallow – bail out and let compensation handle nothing (since nothing else was written)
                 logger.LogError(ex, "[Licensing Phase] Rolled back for tenant {TenantKey}", t.TenantKey);
                 throw;
             }
@@ -190,7 +200,7 @@ public static class Provisioning
 
             // ----------------- CREATE + SEED TENANT DB -----------------
 
-            logger.LogInformation("[Tenant DB Phase] Creating and seeding tenant database {DbName} for {TenantKey}", dbName, t.TenantKey);
+            logger.LogInformation("[Tenant DB Phase] Creating and seeding tenant database {DbName} for {CustomerName}", dbName, t.CustomerName);
             await using var sourceTenant = new MySqlConnection(cfg.ConnectionStrings.SourceTenant);
             await sourceTenant.OpenAsync();
 
@@ -206,7 +216,9 @@ public static class Provisioning
 
                     await using var tenantConn = await OpenTenantAsync(cfg.ConnectionStrings.SourceTenant!, dbName);
                     logger.LogInformation("[Seed Phase] Seeding tenant data...");
-                    await SeedTenantDataAsync(tenantConn, t, cfg, aspnetuserId!, uniqueToken);
+
+                    
+                    await SeedTenantDataAsync(tenantConn, t, cfg, aspnetuserId!, licenses);
                     logger.LogInformation("[Seed Phase] Tenant data seeded successfully.");
 
                     if (cfg.Onboarding.LoadSeedData)
@@ -224,7 +236,7 @@ public static class Provisioning
                 await Exec(sourceTenant, $"DROP DATABASE IF EXISTS `{dbName}`;");
 
                 // COMPENSATION: remove multitenant + licensing rows we just created
-                await CompensateAsync(cfg, customerId, licTenantID, licenseTypeIds, customerLicenseId, multiTenantId, aspnetuserId, dbName, logger);
+                await CompensateAsync(cfg, customerId, licTenantID, licenses, multiTenantId, aspnetuserId, dbName, logger);
 
                 throw new InvalidOperationException("Tenant schema/seed failed.", ex);
             }
@@ -236,7 +248,6 @@ public static class Provisioning
         catch
         {
             // if failure before tenant DB phase (or compensation already done), still ensure lock release in finally
-
             throw;
         }
         finally
@@ -244,9 +255,8 @@ public static class Provisioning
             _ = await Scalar<int?>(lic, "SELECT RELEASE_LOCK(@k);", P("@k", lockKey));
         }
     }
-
-    // ----------------- Tenant seed (kept as-is except multi-stmt removal) -----------------
-    public static async Task<TenantSeedResult> SeedTenantDataAsync(MySqlConnection tenantConn, TenantConfig t, AppConfig cfg, string aspnetuserId, string uniqueToken)
+    // ----------------- Tenant seed (improved LicenseType & customerlicenses logic + securityactivitytypes) -----------------
+    public static async Task<TenantSeedResult> SeedTenantDataAsync(MySqlConnection tenantConn, TenantConfig t, AppConfig cfg, string aspnetuserId, List<licenses> licenses)
     {
         if (tenantConn is null) throw new ArgumentNullException(nameof(tenantConn));
         if (string.IsNullOrWhiteSpace(aspnetuserId)) throw new ArgumentException("aspnetuserId is required", nameof(aspnetuserId));
@@ -256,16 +266,36 @@ public static class Provisioning
 
         await using var tx = await tenantConn.BeginTransactionAsync(IsolationLevel.ReadCommitted);
 
-        var ltType = t.LicenseType[0].LicenseType;
+        long licenseTypeId = 0;
 
-        long licenseTypeId = (await Scalar<long?>(tenantConn, tx, "SELECT `LicenseTypeID` FROM `licensetypes` WHERE `Type`=@type LIMIT 1;",
-                               P("@type", ltType))) ?? 0;
-
-        if (licenseTypeId == 0)
+        // Loop through all license types in TenantConfig
+        foreach (var lt in t.LicenseType)
         {
-            await Exec(tenantConn, tx, @" INSERT INTO licensetypes (LicenseTypeID,Type) VALUES (1,@Type);", P("@Type", ltType));
-            licenseTypeId = 1;
+            if (lt is null || string.IsNullOrWhiteSpace(lt.LicenseType))
+                continue;
+
+            var existingId = await Scalar<long?>(tenantConn, tx,
+                "SELECT `LicenseTypeID` FROM `licensetypes` WHERE `Type`=@type LIMIT 1;",
+                P("@type", lt.LicenseType)) ?? 0;
+
+            if (existingId == 0)
+            {
+                await Exec(tenantConn, tx, @"
+            INSERT INTO licensetypes (Type) VALUES (@Type);",
+                    P("@Type", lt.LicenseType));
+
+                existingId = await Scalar<long?>(tenantConn, tx, "SELECT LAST_INSERT_ID();") ?? 0;
+            }
+
+            // Use the first inserted or existing ID for admin user binding
+            if (licenseTypeId == 0)
+                licenseTypeId = existingId;
         }
+
+        // ================= SECURITY ACTIVITIES TYPES =================
+        var scriptPath = Path.Combine(AppContext.BaseDirectory, "Scripts", "securityactivitytypes.sql");
+       
+         await ScriptRunner.ExecuteSqlScriptAsync(tenantConn, tx, scriptPath);
 
         const string deptName = "Admin";
         const string deptDesc = "Admin";
@@ -289,20 +319,20 @@ public static class Provisioning
         if (userId == 0)
         {
             await Exec(tenantConn, tx, @"
-                INSERT INTO `users` (`UserID`,
-                    `FirstName`, `LastName`, `Username`, `ContactEmail`, `Title`,
-                    `DepartmentID`, `Address1`, `Address2`, `City`, `State`, `Zip`,
-                    `Country`, `CarrierID`, `Cell`, `OfficePhone`, `OfficeFax`, `Extension`,
-                    `CellNotify`, `EmailNotify`, `HourlyRate`, `ReportsTo`, `DefaultIndirectLabor`,
-                    `StartDate`, `EmploymentType`, `PayrollType`,
-                    `UniqueToken`, `AspNetUserId`, `LicenseTypeID`)
-                VALUES (1,
-                    @FirstName, @LastName, @UserName, @ContactEmail, @Title,
-                    @DepartmentID, @Address1, @Address2, @City, @State, @Zip,
-                    @Country, @CarrierID, @Cell, @OfficePhone, @OfficeFax, @Extension,
-                    @CellNotify, @EmailNotify, @HourlyRate, @ReportsTo, @DefaultIndirectLabor,
-                    @StartDate, @EmploymentType, @PayrollType,
-                    @UniqueToken, @AspNetUserID, @LicenseTypeID);",
+                    INSERT INTO `users` (`UserID`,
+                        `FirstName`, `LastName`, `Username`, `ContactEmail`, `Title`,
+                        `DepartmentID`, `Address1`, `Address2`, `City`, `State`, `Zip`,
+                        `Country`, `CarrierID`, `Cell`, `OfficePhone`, `OfficeFax`, `Extension`,
+                        `CellNotify`, `EmailNotify`, `HourlyRate`, `ReportsTo`, `DefaultIndirectLabor`,
+                        `StartDate`, `EmploymentType`, `PayrollType`,
+                        `UniqueToken`, `AspNetUserId`, `LicenseTypeID`)
+                    VALUES (1,
+                        @FirstName, @LastName, @UserName, @ContactEmail, @Title,
+                        @DepartmentID, @Address1, @Address2, @City, @State, @Zip,
+                        @Country, @CarrierID, @Cell, @OfficePhone, @OfficeFax, @Extension,
+                        @CellNotify, @EmailNotify, @HourlyRate, @ReportsTo, @DefaultIndirectLabor,
+                        @StartDate, @EmploymentType, @PayrollType,
+                        @UniqueToken, @AspNetUserID, @LicenseTypeID);",
                 P("@FirstName", t.AdminFirstName ?? string.Empty),
                 P("@LastName", t.AdminLastName ?? string.Empty),
                 P("@UserName", t.AdminEmail!),
@@ -321,7 +351,7 @@ public static class Provisioning
                 P("@StartDate", DateTime.UtcNow.Date),
                 P("@EmploymentType", DBNull.Value), P("@PayrollType", DBNull.Value),
 
-                P("@UniqueToken", uniqueToken),
+                P("@UniqueToken", licenses[0].UniqueToken),
                 P("@AspNetUserID", aspnetuserId),
                 P("@LicenseTypeID", licenseTypeId));
 
@@ -334,7 +364,7 @@ public static class Provisioning
         if (adminRoleId == 0)
         {
             await Exec(tenantConn, tx, @" INSERT INTO securityroles (Role, Description)
-                                          VALUES ('Administrator', 'Responsible for software user administration.');");
+                                              VALUES ('Administrator', 'Responsible for software user administration.');");
             adminRoleId = await Scalar<long?>(tenantConn, tx, "SELECT LAST_INSERT_ID();") ?? 0;
         }
 
@@ -343,16 +373,16 @@ public static class Provisioning
 
         // grant ALL activities (SINGLE statement, multi-stmt removed)
         await Exec(tenantConn, tx, @"
-            INSERT INTO securityroleactivities (RoleID, ActivityID)
-            SELECT @RoleID, sa.ActivityID
-            FROM securityactivities sa
-            ON DUPLICATE KEY UPDATE Granted=VALUES(Granted);",
+                INSERT INTO securityroleactivities (RoleID, ActivityID)
+                SELECT @RoleID, sa.ActivityID
+                FROM securityactivities sa
+                ON DUPLICATE KEY UPDATE Granted=VALUES(Granted);",
             P("@RoleID", adminRoleId));
 
         await tx.CommitAsync();
 
         var totalGranted = await Scalar<int?>(tenantConn,
-            "SELECT COUNT(*) FROM securityroleactivities WHERE RoleID=@RoleID AND Granted=1;", P("@RoleID", adminRoleId)) ?? 0;
+        "SELECT COUNT(*) FROM securityroleactivities WHERE RoleID=@RoleID AND Granted=1;", P("@RoleID", adminRoleId)) ?? 0;
 
         return new TenantSeedResult(licenseTypeId, userId, adminRoleId, totalGranted);
     }
@@ -476,7 +506,7 @@ public static class Provisioning
                     `LastValue` = VALUES(`LastValue`);");
 
             // 16) FILECATEGORIES — seed default record (idempotent)
-            await Exec(tenantConn, tx, @"
+            await ExecTx(tenantConn, tx, @"
                 INSERT INTO `filecategories` (`FileCategoryID`, `Category`, `Subcategory`, `Description`)
                 VALUES (1, 'Miscellaneous', '', 'Empty Procedure for a Service Task')
                 ON DUPLICATE KEY UPDATE 
@@ -495,7 +525,7 @@ public static class Provisioning
                 ");
 
             // 18) SALESPROCESSSTEPS — default steps for the sales process
-             await ExecTx(tenantConn, tx, @"
+            await ExecTx(tenantConn, tx, @"
                 INSERT INTO salesprocesssteps (SalesProcessStepID, CreatedBy, UpdatedBy, SalesProcessID, Step, WinPercent, DurationInDays, Description)
                 VALUES
                     (279, 1, NULL, 1, 'New Prospect', 10.00, 30, 'New Prospect'),
@@ -676,7 +706,7 @@ public static class Provisioning
 
 
     // ----------------- Compensation -----------------
-    private static async Task CompensateAsync(AppConfig cfg, long customerId, long licTenantID, List<long> licenseTypeIds, long customerLicenseId,
+    private static async Task CompensateAsync(AppConfig cfg, long customerId, long licTenantID, List<licenses> licenses,
         string? multiTenantId, string? aspnetuserId, string dbName, ILogger logger)
     {
         try
@@ -684,13 +714,12 @@ public static class Provisioning
             await using var lic = new MySqlConnection(cfg.ConnectionStrings.Licensing);
             await lic.OpenAsync();
 
-            if (customerLicenseId > 0)
-                await Exec(lic, "DELETE FROM customerlicenses WHERE LicenseID=@id;", P("@id", customerLicenseId));
-            if (licenseTypeIds.Any())
+            if (licenses.Any())
             {
-                foreach (var id in licenseTypeIds)
+                foreach (var license in licenses)
                 {
-                    await Exec(lic, "DELETE FROM licensetypes WHERE LicenseTypeID=@id;", P("@id", id));
+                    await Exec(lic, "DELETE FROM customerlicenses WHERE LicenseID=@id;", P("@id", license.customerLicenseId));
+                    await Exec(lic, "DELETE FROM licensetypes WHERE LicenseTypeID=@id;", P("@id", license.licenseTypeId));
                 }
             }
             if (licTenantID > 0)
@@ -819,4 +848,12 @@ public static class Provisioning
         await conn.OpenAsync();
         return conn;
     }
+}
+
+
+public class licenses
+{
+    public long licenseTypeId { get; set; }
+    public long customerLicenseId { get; set; }
+    public string UniqueToken { get; set; }
 }
